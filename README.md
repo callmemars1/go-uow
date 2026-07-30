@@ -13,7 +13,7 @@ Two implementations ship with the library: `pgxv5` (PostgreSQL over `pgx/v5`) an
 go get github.com/callmemars1/go-uow/v2
 ```
 
-Requires Go 1.26 or later. Upgrading from `v0.x`/`v1.x`? See
+Requires Go 1.25 or later. Upgrading from `v0.x`/`v1.x`? See
 [Migrating from v1](#migrating-from-v1) — the import path changed and there are
 breaking API changes.
 
