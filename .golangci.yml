@@ -11,6 +11,13 @@ linters:
     - rowserrcheck
     - sqlclosecheck
 
+  exclusions:
+    rules:
+      # Doc comments are written where they earn their keep, not on every
+      # exported symbol.
+      - linters: [revive]
+        text: "^(exported|package-comments):"
+
 formatters:
   enable:
     - gofmt

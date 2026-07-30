@@ -29,7 +29,7 @@ func NewFactory[TRepoRegistry any](
 	}
 }
 
-func (f *Factory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegistry], error) {
+func (f *Factory[TRepoRegistry]) NewUOW(_ context.Context) (uow.UOW[TRepoRegistry], error) {
 	uow := newSQLUOW(f.db, f.repoRegistryFactory)
 
 	return uow, nil

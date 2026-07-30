@@ -23,6 +23,7 @@ type RetryPolicy struct {
 	IsRetryable func(error) bool
 }
 
+// DefaultRetryPolicy retries three times with a short, jittered backoff.
 func DefaultRetryPolicy(isRetryable func(error) bool) RetryPolicy {
 	return RetryPolicy{
 		MaxAttempts: 3,
@@ -89,7 +90,7 @@ func RunTxWithRetry[TRepoRegistry any, TReturn any](
 		}
 
 		if waitErr := wait(ctx, retry.BackoffFor(attempt, rand.Float64())); waitErr != nil {
-			return zero, fmt.Errorf("unitofwork: retry aborted (last error: %v): %w", err, waitErr)
+			return zero, fmt.Errorf("unitofwork: retry aborted (last error: %w): %w", err, waitErr)
 		}
 	}
 }

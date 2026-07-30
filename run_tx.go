@@ -6,8 +6,15 @@ import (
 	"fmt"
 )
 
+// TxActionWithResult is the work to run inside a transaction. It receives the
+// repository registry bound to that transaction and returns its result.
 type TxActionWithResult[TRepoRegistry any, TReturn any] func(TRepoRegistry) (TReturn, error)
 
+// RunTxWithResult runs action in a transaction and returns its result. The
+// transaction is committed when action returns nil, and rolled back when it
+// returns an error or panics; a panic is re-raised after the rollback. On any
+// failure the zero value is returned, and the error is wrapped with the stage it
+// failed at while staying inspectable through errors.Is.
 func RunTxWithResult[TRepoRegistry any, TReturn any](
 	ctx context.Context,
 	factory Factory[TRepoRegistry],
@@ -42,7 +49,7 @@ func RunTxWithResult[TRepoRegistry any, TReturn any](
 	res, err := action(u.MustRepoRegistry())
 	if err != nil {
 		if rbErr := u.Rollback(ctx); rbErr != nil {
-			return zero, fmt.Errorf("unitofwork: action failed (rollback also failed: %v): %w", rbErr, err)
+			return zero, fmt.Errorf("unitofwork: action failed (rollback also failed: %w): %w", rbErr, err)
 		}
 
 		return zero, err
@@ -55,8 +62,10 @@ func RunTxWithResult[TRepoRegistry any, TReturn any](
 	return res, nil
 }
 
+// TxAction is TxActionWithResult for work that produces no result.
 type TxAction[TRepoRegistry any] func(TRepoRegistry) error
 
+// RunTx runs action in a transaction, discarding its result.
 func RunTx[TRepoRegistry any](
 	ctx context.Context,
 	factory Factory[TRepoRegistry],
@@ -74,8 +83,8 @@ func RunTx[TRepoRegistry any](
 // in the chain for errors.Is, anything else is rendered into the message.
 func panicWithRollbackError(p any, rollbackErr error) error {
 	if pErr, ok := p.(error); ok {
-		return fmt.Errorf("unitofwork: panic during transaction (rollback also failed: %v): %w", rollbackErr, pErr)
+		return fmt.Errorf("unitofwork: panic during transaction (rollback also failed: %w): %w", rollbackErr, pErr)
 	}
 
-	return fmt.Errorf("unitofwork: panic during transaction (rollback also failed: %v): %v", rollbackErr, p)
+	return fmt.Errorf("unitofwork: panic during transaction (rollback also failed: %w): %v", rollbackErr, p)
 }
