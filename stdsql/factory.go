@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/callmemars1/go-uow"
+	uow "github.com/callmemars1/go-uow/v2"
 )
 
 var _ uow.Factory[any] = &Factory[any]{}
@@ -17,22 +17,20 @@ type Factory[TRepoRegistry any] struct {
 	repoRegistryFactory RepoRegistryFactory[TRepoRegistry]
 }
 
+// NewFactory builds a factory over db. The database handle stays owned by the
+// caller — the factory never closes it.
 func NewFactory[TRepoRegistry any](
 	db *sql.DB,
 	repoRegistryFactory RepoRegistryFactory[TRepoRegistry],
-) (*Factory[TRepoRegistry], error) {
+) *Factory[TRepoRegistry] {
 	return &Factory[TRepoRegistry]{
 		db:                  db,
 		repoRegistryFactory: repoRegistryFactory,
-	}, nil
+	}
 }
 
-func (f *Factory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegistry], error) {
+func (f *Factory[TRepoRegistry]) NewUOW(_ context.Context) (uow.UOW[TRepoRegistry], error) {
 	uow := newSQLUOW(f.db, f.repoRegistryFactory)
 
 	return uow, nil
-}
-
-func (f *Factory[TRepoRegistry]) Release() error {
-	return f.db.Close()
 }
