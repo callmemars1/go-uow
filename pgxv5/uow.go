@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/callmemars1/go-uow"
+	uow "github.com/callmemars1/go-uow/v2"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,14 +25,6 @@ func newPgUOW[TRepoRegistry any](conn *pgxpool.Conn, repoRegistryFactory RepoReg
 		conn:                conn,
 		repoRegistryFactory: repoRegistryFactory,
 	}
-}
-
-func (u *pgUOW[TRepoRegistry]) RepoRegistry() (*TRepoRegistry, error) {
-	if u.tx == nil {
-		return nil, uow.ErrTransactionNotStarted
-	}
-
-	return &u.repoRegistry, nil
 }
 
 func (u *pgUOW[TRepoRegistry]) MustRepoRegistry() TRepoRegistry {
@@ -58,21 +50,43 @@ func (u *pgUOW[TRepoRegistry]) Begin(ctx context.Context, options *sql.TxOptions
 }
 
 func (u *pgUOW[TRepoRegistry]) Commit(ctx context.Context) error {
-	defer u.conn.Release()
 	if u.tx == nil {
 		return uow.ErrTransactionNotStarted
 	}
 
-	return u.tx.Commit(ctx)
+	if err := u.tx.Commit(ctx); err != nil {
+		return err
+	}
+	u.tx = nil
+
+	return nil
 }
 
 func (u *pgUOW[TRepoRegistry]) Rollback(ctx context.Context) error {
-	defer u.conn.Release()
 	if u.tx == nil {
 		return uow.ErrTransactionNotStarted
 	}
 
-	return u.tx.Rollback(ctx)
+	if err := u.tx.Rollback(ctx); err != nil {
+		return err
+	}
+	u.tx = nil
+
+	return nil
+}
+
+func (u *pgUOW[TRepoRegistry]) Close() {
+	if u.tx != nil {
+		// The request context may already be cancelled by the time cleanup runs,
+		// which would make the rollback a no-op — use a fresh context instead.
+		_ = u.tx.Rollback(context.Background())
+		u.tx = nil
+	}
+
+	if u.conn != nil {
+		u.conn.Release()
+		u.conn = nil
+	}
 }
 
 func mapSQLTxOptionsToPgx(options *sql.TxOptions) pgx.TxOptions {

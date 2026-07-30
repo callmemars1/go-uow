@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/callmemars1/go-uow"
+	uow "github.com/callmemars1/go-uow/v2"
 )
 
 var _ uow.Factory[any] = &Factory[any]{}
@@ -31,8 +31,4 @@ func (f *Factory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegis
 	uow := newSQLUOW(f.db, f.repoRegistryFactory)
 
 	return uow, nil
-}
-
-func (f *Factory[TRepoRegistry]) Release() error {
-	return f.db.Close()
 }

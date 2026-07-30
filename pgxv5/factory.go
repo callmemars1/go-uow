@@ -3,7 +3,7 @@ package pgxv5
 import (
 	"context"
 
-	"github.com/callmemars1/go-uow"
+	uow "github.com/callmemars1/go-uow/v2"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,9 +38,4 @@ func (f *Factory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegis
 	uow := newPgUOW(conn, f.repoRegistryFactory)
 
 	return uow, nil
-}
-
-func (f *Factory[TRepoRegistry]) Release() error {
-	f.pool.Close()
-	return nil
 }

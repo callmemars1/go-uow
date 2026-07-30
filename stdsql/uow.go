@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	"github.com/callmemars1/go-uow"
+	uow "github.com/callmemars1/go-uow/v2"
 )
 
 var _ uow.UOW[any] = &sqlUOW[any]{}
@@ -45,18 +45,38 @@ func (u *sqlUOW[TRepoRegistry]) Begin(ctx context.Context, options *sql.TxOption
 	return nil
 }
 
-func (u *sqlUOW[TRepoRegistry]) Commit(ctx context.Context) error {
+func (u *sqlUOW[TRepoRegistry]) Commit(_ context.Context) error {
 	if u.tx == nil {
 		return uow.ErrTransactionNotStarted
 	}
 
-	return u.tx.Commit()
+	if err := u.tx.Commit(); err != nil {
+		return err
+	}
+	u.tx = nil
+
+	return nil
 }
 
-func (u *sqlUOW[TRepoRegistry]) Rollback(ctx context.Context) error {
+func (u *sqlUOW[TRepoRegistry]) Rollback(_ context.Context) error {
 	if u.tx == nil {
 		return uow.ErrTransactionNotStarted
 	}
 
-	return u.tx.Rollback()
+	if err := u.tx.Rollback(); err != nil {
+		return err
+	}
+	u.tx = nil
+
+	return nil
+}
+
+// Close rolls back a still-open transaction and returns its connection to the
+// pool. database/sql owns the connection itself, so there is nothing else to
+// release here. Close is idempotent.
+func (u *sqlUOW[TRepoRegistry]) Close() {
+	if u.tx != nil {
+		_ = u.tx.Rollback()
+		u.tx = nil
+	}
 }
