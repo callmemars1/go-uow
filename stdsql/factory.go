@@ -17,14 +17,16 @@ type Factory[TRepoRegistry any] struct {
 	repoRegistryFactory RepoRegistryFactory[TRepoRegistry]
 }
 
+// NewFactory builds a factory over db. The database handle stays owned by the
+// caller — the factory never closes it.
 func NewFactory[TRepoRegistry any](
 	db *sql.DB,
 	repoRegistryFactory RepoRegistryFactory[TRepoRegistry],
-) (*Factory[TRepoRegistry], error) {
+) *Factory[TRepoRegistry] {
 	return &Factory[TRepoRegistry]{
 		db:                  db,
 		repoRegistryFactory: repoRegistryFactory,
-	}, nil
+	}
 }
 
 func (f *Factory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegistry], error) {
