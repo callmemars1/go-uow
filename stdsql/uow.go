@@ -3,7 +3,6 @@ package stdsql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 
 	uow "github.com/callmemars1/go-uow/v2"
 )
@@ -33,9 +32,10 @@ func (u *sqlUOW[TRepoRegistry]) MustRepoRegistry() TRepoRegistry {
 }
 
 func (u *sqlUOW[TRepoRegistry]) Begin(ctx context.Context, options *sql.TxOptions) error {
+	// Returned as is: RunTx* already says which stage failed.
 	tx, err := u.db.BeginTx(ctx, options)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return err
 	}
 	u.tx = tx
 
