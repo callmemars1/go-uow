@@ -1,51 +1,35 @@
 # go-uow
 
-A generic Unit of Work (UOW) pattern implementation for Go with PostgreSQL support using pgx/v5.
+A generic Unit of Work implementation for Go. Transactions are opened, committed
+and rolled back in one place; your code only writes the work that happens inside
+them.
 
-## Overview
-
-This library provides a clean and type-safe implementation of the Unit of Work pattern, designed to simplify database transaction management in Go applications. It supports PostgreSQL through the `pgx/v5` driver and offers a generic interface that can work with any repository registry.
-
-## Features
-
-- **Generic Design**: Type-safe implementation using Go generics
-- **PostgreSQL Support**: Built on top of `pgx/v5` for high-performance PostgreSQL operations
-- **Transaction Management**: Automatic transaction handling with commit/rollback
-- **Isolation Levels**: Support for all PostgreSQL transaction isolation levels
-- **Read-Only Transactions**: Built-in support for read-only transaction modes
-- **Error Handling**: Comprehensive error handling with custom error types
-- **Resource Management**: Automatic connection pool management
+Two implementations ship with the library: `pgxv5` (PostgreSQL over `pgx/v5`) and
+`stdsql` (anything with a `database/sql` driver).
 
 ## Installation
 
 ```bash
-go get github.com/callmemars1/go-uow
+go get github.com/callmemars1/go-uow/v2
 ```
 
-## Quick Start
+Requires Go 1.26 or later. Upgrading from `v0.x`/`v1.x`? See
+[Migrating from v1](#migrating-from-v1) — the import path changed and there are
+breaking API changes.
 
-### 1. Define Your Repository Registry
+## Quick start
+
+### 1. Define the repository registry
+
+The registry is whatever set of repositories your transaction needs. It is built
+per transaction, over that transaction's handle.
 
 ```go
-type UserRepository interface {
-    Create(ctx context.Context, user *User) error
-    GetByID(ctx context.Context, id string) (*User, error)
-}
-
-type OrderRepository interface {
-    Create(ctx context.Context, order *Order) error
-    GetByUserID(ctx context.Context, userID string) ([]*Order, error)
-}
-
 type RepoRegistry struct {
     Users  UserRepository
     Orders OrderRepository
 }
-```
 
-### 2. Create Repository Factory
-
-```go
 func NewRepoRegistry(tx pgx.Tx) RepoRegistry {
     return RepoRegistry{
         Users:  NewUserRepository(tx),
@@ -54,432 +38,270 @@ func NewRepoRegistry(tx pgx.Tx) RepoRegistry {
 }
 ```
 
-### 3. Initialize UOW Factory
+### 2. Build the factory
 
 ```go
 pool, err := pgxpool.New(ctx, "postgres://user:password@localhost:5432/dbname")
 if err != nil {
     log.Fatal(err)
 }
+defer pool.Close() // the pool is yours: the factory never closes it
 
-factory, err := pgxv5.NewFactory(pool, NewRepoRegistry)
-if err != nil {
-    log.Fatal(err)
-}
-// Note: In real applications, the factory should be a long-lived resource
-// Only call factory.Release() when shutting down your application
+factory := pgxv5.NewFactory(pool, NewRepoRegistry)
 ```
 
-### 4. Use the Unit of Work
+The factory is a long-lived value — build it once at startup and inject it.
+
+### 3. Run transactions
 
 ```go
-// Simple transaction
-err := uow.RunTx(ctx, factory, func(uow uow.UOW[RepoRegistry]) error {
-    repos := uow.MustRepoRegistry()
-    
+// No result: committed if the action returns nil, rolled back otherwise.
+err := uow.RunTx(ctx, factory, func(r RepoRegistry) error {
     user := &User{Name: "John Doe"}
-    if err := repos.Users.Create(ctx, user); err != nil {
+    if err := r.Users.Create(ctx, user); err != nil {
         return err
     }
-    
-    order := &Order{UserID: user.ID, Amount: 100}
-    return repos.Orders.Create(ctx, order)
+
+    return r.Orders.Create(ctx, &Order{UserID: user.ID, Amount: 100})
 }, uow.DefaultTxOptions())
 
-// Transaction with result
-result, err := uow.RunTxWithResult(ctx, factory, func(uow uow.UOW[RepoRegistry]) (*User, error) {
-    repos := uow.MustRepoRegistry()
-    return repos.Users.GetByID(ctx, "user-123")
-}, uow.SerializableTxOptions())
+// With a result, returned by value.
+user, err := uow.RunTxWithResult(ctx, factory, func(r RepoRegistry) (User, error) {
+    return r.Users.GetByID(ctx, "user-123")
+}, uow.ReadOnlyTxOptions())
 ```
 
-## API Reference
+`RunTx` and `RunTxWithResult` are the only sanctioned entry points. They own the
+whole lifecycle: acquire, begin, commit or roll back, and release — including
+when the action panics, in which case the transaction is rolled back and the
+panic is re-raised.
 
-### Core Interfaces
+## Transaction options
 
-#### UOW Interface
+Options are plain `*sql.TxOptions`. Three helpers cover the common cases:
+
+| Helper | Isolation | Access |
+| --- | --- | --- |
+| `uow.DefaultTxOptions()` | read committed | read-write |
+| `uow.SerializableTxOptions()` | serializable | read-write |
+| `uow.ReadOnlyTxOptions()` | read committed | read-only |
+
+Passing `nil`, or `sql.LevelDefault`, leaves the choice to the server — the
+library does not substitute a level of its own.
+
+`pgxv5` rejects levels PostgreSQL does not have (`sql.LevelSnapshot`,
+`sql.LevelLinearizable`, `sql.LevelWriteCommitted`): `Begin` fails with
+`pgxv5.ErrUnsupportedIsolationLevel` rather than quietly downgrading you to read
+committed.
+
+## Retries on concurrency conflicts
+
+Optimistic concurrency needs a re-read and a retry, and a retry only makes sense
+in a *new* transaction. `RunTxWithRetry` does exactly that: every attempt gets a
+fresh UOW and a fresh transaction.
+
+```go
+balance, err := uow.RunTxWithRetry(ctx, factory, func(r RepoRegistry) (int, error) {
+    account, err := r.Accounts.GetByID(ctx, id) // re-read on every attempt
+    if err != nil {
+        return 0, err
+    }
+
+    return r.Accounts.Withdraw(ctx, account, 100)
+}, uow.SerializableTxOptions(), pgxv5.DefaultRetryPolicy())
+```
+
+`pgxv5.DefaultRetryPolicy()` retries three times with a jittered backoff on
+SQLSTATE `40001` (serialization failure) and `40P01` (deadlock detected), matched
+through `errors.As` on `*pgconn.PgError` — never on the error text. Everything
+else is returned immediately.
+
+A cancelled context stops the retries at once, including mid-backoff. When the
+attempts run out, the error wraps `uow.ErrRetryExhausted` and the last failure
+stays reachable through `errors.Is`.
+
+Which errors deserve a retry is a driver decision, so the core carries only the
+predicate:
+
+```go
+type RetryPolicy struct {
+    MaxAttempts int                 // total attempts, not extra tries; default 3
+    BaseBackoff time.Duration       // doubles per attempt
+    MaxBackoff  time.Duration       // 0 means uncapped
+    IsRetryable func(error) bool    // nil retries nothing
+}
+```
+
+`stdsql` ships no predicate because its driver is unknown — pass your own, or
+`pgxv5.IsRetryable` for any PostgreSQL driver whose errors unwrap to
+`*pgconn.PgError`.
+
+## Query logging
+
+Off by default. Enable it by handing the factory a `*slog.Logger`:
+
+```go
+factory := pgxv5.NewFactoryWithOptions(pool, logger, pgxv5.DefaultOptions(), NewRepoRegistry)
+```
+
+`Options.QueryLogLevel` sets the level (`pgxv5.WithQueryLogLevel(slog.LevelInfo)`,
+`pgxv5.DisableQueryLogging()`). At `tracelog.LogLevelNone` no tracing wrapper is
+built at all, so disabled logging costs nothing.
+
+> Logged statements include their arguments. Point this at a logger you are happy
+> to have personal data in, or leave it off.
+
+## Errors
+
+Every failure is wrapped with the stage it happened at
+(`unitofwork: failed to begin transaction: …`), and the original error stays
+reachable through `errors.Is` / `errors.As`. An error the action itself returned
+is passed through unwrapped.
+
+If a rollback fails on top of another failure, both are kept: the message names
+the rollback error and `errors.Is` still finds the original.
+
+| Sentinel | Meaning |
+| --- | --- |
+| `uow.ErrTransactionNotStarted` | `Commit`/`Rollback` before `Begin` |
+| `uow.ErrRetryExhausted` | `RunTxWithRetry` ran out of attempts |
+| `pgxv5.ErrUnsupportedIsolationLevel` | the requested level has no PostgreSQL equivalent |
+
+## API
+
 ```go
 type UOW[TRepoRegistry any] interface {
     MustRepoRegistry() TRepoRegistry
-    Begin(ctx context.Context, options TxOptions) error
+    Begin(ctx context.Context, options *sql.TxOptions) error
     Commit(ctx context.Context) error
     Rollback(ctx context.Context) error
+    Close()
 }
-```
 
-#### Factory Interface
-```go
 type Factory[TRepoRegistry any] interface {
     NewUOW(ctx context.Context) (UOW[TRepoRegistry], error)
-    Release() error
 }
-```
 
-### Transaction Options
-
-The library uses standard `database/sql.TxOptions` for transaction configuration:
-
-```go
-type TxOptions struct {
-    Isolation IsolationLevel
-    ReadOnly  bool
-}
-```
-
-#### Predefined Options
-- `DefaultTxOptions()`: Read committed, read-write
-- `SerializableTxOptions()`: Serializable, read-write  
-- `ReadOnlyTxOptions()`: Read committed, read-only
-
-#### Standard Isolation Levels
-- `sql.LevelDefault`
-- `sql.LevelReadUncommitted`
-- `sql.LevelReadCommitted`
-- `sql.LevelRepeatableRead`
-- `sql.LevelSerializable`
-- `sql.LevelSnapshot`
-- `sql.LevelLinearizable`
-
-### Helper Functions
-
-#### RunTx
-Executes a transaction without returning a result:
-```go
 func RunTx[TRepoRegistry any](
     ctx context.Context,
     factory Factory[TRepoRegistry],
     action TxAction[TRepoRegistry],
-    options TxOptions,
+    options *sql.TxOptions,
 ) error
-```
 
-#### RunTxWithResult
-Executes a transaction and returns a result:
-```go
-func RunTxWithResult[TRepoRegistry any, TReturn any](
+func RunTxWithResult[TRepoRegistry, TReturn any](
     ctx context.Context,
     factory Factory[TRepoRegistry],
     action TxActionWithResult[TRepoRegistry, TReturn],
-    options TxOptions,
-) (res *TReturn, err error)
+    options *sql.TxOptions,
+) (TReturn, error)
+
+func RunTxWithRetry[TRepoRegistry, TReturn any](
+    ctx context.Context,
+    factory Factory[TRepoRegistry],
+    action TxActionWithResult[TRepoRegistry, TReturn],
+    options *sql.TxOptions,
+    retry RetryPolicy,
+) (TReturn, error)
 ```
 
-## Error Handling
+`Close` is the cleanup hook the `RunTx*` helpers defer immediately after creating
+a UOW. It rolls back a still-open transaction and releases the connection, is
+idempotent, and rolls back on a background context so cleanup still happens when
+the request context is already cancelled.
 
-The library provides custom error types:
-- `ErrTransactionNotStarted`: Returned when attempting to access repositories before starting a transaction
+### Why `MustRepoRegistry` panics
 
-## Best Practices
+It is only ever called from inside `RunTx*`, after `Begin` has succeeded, so the
+"transaction not started" case is unreachable through the public API. It stays a
+panic rather than an error return so the action signature carries no error that
+can never occur. Implementing `UOW` yourself is the only way to reach it — that
+is the contract those implementations must honour.
 
-1. **Always use the helper functions**: `RunTx` and `RunTxWithResult` handle transaction lifecycle automatically
-2. **Define repository interfaces**: This ensures type safety and testability
-3. **Use appropriate isolation levels**: Choose based on your application's consistency requirements
-4. **Handle errors properly**: Always check returned errors from UOW operations
-5. **Release resources**: Call `factory.Release()` only when shutting down your application, not immediately after creation
+### The pool is yours
 
-## Factory Lifecycle Management
+Factories never close the pool or the `*sql.DB` they were given: its lifecycle
+belongs to whoever created it (usually a DI container's shutdown hook).
 
-The factory should be a long-lived resource in your application. Here are common patterns:
+### Other databases
 
-### Global Variable Pattern
-```go
-var factory uow.Factory[RepoRegistry]
-
-func init() {
-    pool, err := pgxpool.New(context.Background(), "postgres://...")
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    factory, err = pgxv5.NewFactory(pool, NewRepoRegistry)
-    if err != nil {
-        log.Fatal(err)
-    }
-}
-
-func shutdown() {
-    if factory != nil {
-        factory.Release()
-    }
-}
-```
-
-### Dependency Injection Pattern
-```go
-type App struct {
-    Factory uow.Factory[RepoRegistry]
-}
-
-func NewApp() *App {
-    pool, err := pgxpool.New(context.Background(), "postgres://...")
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    factory, err := pgxv5.NewFactory(pool, NewRepoRegistry)
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    return &App{Factory: factory}
-}
-
-func (app *App) Shutdown() {
-    if app.Factory != nil {
-        app.Factory.Release()
-    }
-}
-```
-
-## Example: Complete Application
+Any type satisfying `UOW` and `Factory` works with the helpers. `stdsql` covers
+every `database/sql` driver:
 
 ```go
-package main
-
-import (
-    "context"
-    "log"
-    
-    "github.com/callmemars1/go-uow"
-    "github.com/callmemars1/go-uow/pgxv5"
-    "github.com/jackc/pgx/v5/pgxpool"
-)
-
-type User struct {
-    ID   string
-    Name string
-}
-
-type UserRepository interface {
-    Create(ctx context.Context, user *User) error
-    GetByID(ctx context.Context, id string) (*User, error)
-}
-
-type userRepository struct {
-    tx pgx.Tx
-}
-
-func NewUserRepository(tx pgx.Tx) UserRepository {
-    return &userRepository{tx: tx}
-}
-
-func (r *userRepository) Create(ctx context.Context, user *User) error {
-    // Implementation using r.tx
-    return nil
-}
-
-func (r *userRepository) GetByID(ctx context.Context, id string) (*User, error) {
-    // Implementation using r.tx
-    return nil, nil
-}
-
-type RepoRegistry struct {
-    Users UserRepository
-}
-
-func NewRepoRegistry(tx pgx.Tx) RepoRegistry {
-    return RepoRegistry{
-        Users: NewUserRepository(tx),
-    }
-}
-
-func main() {
-    ctx := context.Background()
-    
-    pool, err := pgxpool.New(ctx, "postgres://user:password@localhost:5432/dbname")
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    factory, err := pgxv5.NewFactory(pool, NewRepoRegistry)
-    if err != nil {
-        log.Fatal(err)
-    }
-    // In a real application, you would typically:
-    // 1. Store the factory as a global variable, or
-    // 2. Pass it through dependency injection, or
-    // 3. Use it as a singleton
-    // Only call factory.Release() when shutting down your application
-    
-    // Create a user
-    err = uow.RunTx(ctx, factory, func(uow uow.UOW[RepoRegistry]) error {
-        repos := uow.MustRepoRegistry()
-        user := &User{Name: "John Doe"}
-        return repos.Users.Create(ctx, user)
-    }, uow.DefaultTxOptions())
-    
-    if err != nil {
-        log.Fatal(err)
-    }
-}
-```
-
-## Custom Database Implementations
-
-The library provides base interfaces that allow you to implement the UOW pattern for any database. The core interfaces are database-agnostic:
-
-### Core Interfaces
-```go
-type UOW[TRepoRegistry any] interface {
-    MustRepoRegistry() TRepoRegistry
-    Begin(ctx context.Context, options TxOptions) error
-    Commit(ctx context.Context) error
-    Rollback(ctx context.Context) error
-}
-
-type Factory[TRepoRegistry any] interface {
-    NewUOW(ctx context.Context) (UOW[TRepoRegistry], error)
-    Release() error
-}
-```
-
-### Implementing for Other Databases
-
-To implement UOW for a different database, you need to:
-
-1. **Implement the `UOW` interface** for your database's transaction type
-2. **Implement the `Factory` interface** to create UOW instances
-3. **Use the same helper functions** (`RunTx`, `RunTxWithResult`) with your implementation
-
-#### Example: MySQL Implementation
-```go
-import (
-    "database/sql"
-    "github.com/go-sql-driver/mysql"
-)
-
-type MySQLUOW[TRepoRegistry any] struct {
-    tx           *sql.Tx
-    repoRegistry TRepoRegistry
-}
-
-func (u *MySQLUOW[TRepoRegistry]) MustRepoRegistry() TRepoRegistry {
-    return u.repoRegistry
-}
-
-func (u *MySQLUOW[TRepoRegistry]) Begin(ctx context.Context, options TxOptions) error {
-    // MySQL doesn't support all PostgreSQL isolation levels
-    // Map to supported levels or use defaults
-    return nil // Transaction already started
-}
-
-func (u *MySQLUOW[TRepoRegistry]) Commit(ctx context.Context) error {
-    return u.tx.Commit()
-}
-
-func (u *MySQLUOW[TRepoRegistry]) Rollback(ctx context.Context) error {
-    return u.tx.Rollback()
-}
-
-type MySQLFactory[TRepoRegistry any] struct {
-    db           *sql.DB
-    repoFactory  func(*sql.Tx) TRepoRegistry
-}
-
-func NewMySQLFactory(db *sql.DB, repoFactory func(*sql.Tx) TRepoRegistry) *MySQLFactory[TRepoRegistry] {
-    return &MySQLFactory[TRepoRegistry]{
-        db:          db,
-        repoFactory: repoFactory,
-    }
-}
-
-func (f *MySQLFactory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegistry], error) {
-    tx, err := f.db.BeginTx(ctx, nil)
-    if err != nil {
-        return nil, err
-    }
-    
-    return &MySQLUOW[TRepoRegistry]{
-        tx:           tx,
-        repoRegistry: f.repoFactory(tx),
-    }, nil
-}
-
-func (f *MySQLFactory[TRepoRegistry]) Release() error {
-    return f.db.Close()
-}
-```
-
-#### Example: SQLite Implementation
-```go
-import (
-    "database/sql"
-    _ "github.com/mattn/go-sqlite3"
-)
-
-type SQLiteUOW[TRepoRegistry any] struct {
-    tx           *sql.Tx
-    repoRegistry TRepoRegistry
-}
-
-func (u *SQLiteUOW[TRepoRegistry]) MustRepoRegistry() TRepoRegistry {
-    return u.repoRegistry
-}
-
-func (u *SQLiteUOW[TRepoRegistry]) Begin(ctx context.Context, options TxOptions) error {
-    return nil // Transaction already started
-}
-
-func (u *SQLiteUOW[TRepoRegistry]) Commit(ctx context.Context) error {
-    return u.tx.Commit()
-}
-
-func (u *SQLiteUOW[TRepoRegistry]) Rollback(ctx context.Context) error {
-    return u.tx.Rollback()
-}
-
-type SQLiteFactory[TRepoRegistry any] struct {
-    db           *sql.DB
-    repoFactory  func(*sql.Tx) TRepoRegistry
-}
-
-func NewSQLiteFactory(db *sql.DB, repoFactory func(*sql.Tx) TRepoRegistry) *SQLiteFactory[TRepoRegistry] {
-    return &SQLiteFactory[TRepoRegistry]{
-        db:          db,
-        repoFactory: repoFactory,
-    }
-}
-
-func (f *SQLiteFactory[TRepoRegistry]) NewUOW(ctx context.Context) (uow.UOW[TRepoRegistry], error) {
-    tx, err := f.db.BeginTx(ctx, nil)
-    if err != nil {
-        return nil, err
-    }
-    
-    return &SQLiteUOW[TRepoRegistry]{
-        tx:           tx,
-        repoRegistry: f.repoFactory(tx),
-    }, nil
-}
-
-func (f *SQLiteFactory[TRepoRegistry]) Release() error {
-    return f.db.Close()
-}
-```
-
-### Usage with Custom Implementations
-
-Once you have your custom implementation, you can use it with the same helper functions:
-
-```go
-// MySQL example
-db, err := sql.Open("mysql", "user:password@/dbname")
+db, err := sql.Open("pgx", dsn)
 if err != nil {
     log.Fatal(err)
 }
+defer db.Close()
 
-factory := NewMySQLFactory(db, NewRepoRegistry)
-defer factory.Release()
-
-err = uow.RunTx(ctx, factory, func(uow uow.UOW[RepoRegistry]) error {
-    repos := uow.MustRepoRegistry()
-    // Your transaction logic here
-    return nil
-}, uow.DefaultTxOptions())
+factory := stdsql.NewFactory(db, func(tx *sql.Tx) RepoRegistry {
+    return RepoRegistry{Users: NewUserRepository(tx)}
+})
 ```
 
-## Requirements
+## Migrating from v1
 
-- Go 1.24.4 or later
-- PostgreSQL database (for the provided pgx/v5 implementation)
-- `github.com/jackc/pgx/v5` driver (for the provided pgx/v5 implementation)
+Four breaking changes. All of them are compile errors, so nothing fails silently.
+
+**1. The import path gained `/v2`.**
+
+```diff
+-import "github.com/callmemars1/go-uow"
+-import "github.com/callmemars1/go-uow/pgxv5"
++import uow "github.com/callmemars1/go-uow/v2"
++import "github.com/callmemars1/go-uow/v2/pgxv5"
+```
+
+**2. `NewFactory` no longer returns an error.**
+
+```diff
+-factory, err := pgxv5.NewFactory(pool, NewRepoRegistry)
+-if err != nil {
+-    log.Fatal(err)
+-}
++factory := pgxv5.NewFactory(pool, NewRepoRegistry)
+```
+
+**3. `Factory.Release()` is gone.** It closed a pool the factory did not own.
+Close the pool where you created it.
+
+```diff
+-defer factory.Release()
++defer pool.Close()
+```
+
+**4. The action receives the registry, and results come back by value.**
+
+```diff
+-res, err := uow.RunTxWithResult(ctx, factory, func(u uow.UOW[RepoRegistry]) (*User, error) {
+-    r := u.MustRepoRegistry()
+-    return r.Users.GetByID(ctx, id)
+-}, uow.DefaultTxOptions())
+-name := res.Name // res is a *User
++res, err := uow.RunTxWithResult(ctx, factory, func(r RepoRegistry) (User, error) {
++    return r.Users.GetByID(ctx, id)
++}, uow.DefaultTxOptions())
++name := res.Name // res is a User; the zero value on error
+```
+
+**Implementing `UOW` yourself?** The interface gained `Close()`. It must roll
+back an open transaction, release whatever the implementation holds, and do
+nothing on a second call.
+
+Also worth knowing, though neither is a compile error:
+
+- Unsupported isolation levels now fail instead of silently becoming read
+  committed, and `sql.LevelDefault` is left to the server. Code that passed
+  `sql.LevelLinearizable` and believed it got linearizability was already broken;
+  it now finds out.
+- A failing `Begin` no longer leaks its pooled connection. Applications that
+  worked around this by oversizing `MaxConns` can size it for real load.
+
+## Development
+
+```bash
+go build ./...
+go test ./... -race    # starts PostgreSQL in testcontainers; needs Docker
+golangci-lint run
+```
